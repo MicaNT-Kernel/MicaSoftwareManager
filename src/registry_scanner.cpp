@@ -1,5 +1,6 @@
 #include <micamgr/registry_scanner.hpp>
 #include <algorithm>
+#include <cctype>
 #include <unordered_set>
 
 #ifdef _WIN32
@@ -26,12 +27,16 @@ static std::string readRegString(HKEY hKey, const wchar_t* valueName) {
     DWORD bytes = 0;
     LONG res = RegQueryValueExW(hKey, valueName, nullptr, &type, nullptr, &bytes);
     if (res != ERROR_SUCCESS || bytes == 0) return {};
+    if (type != REG_SZ && type != REG_EXPAND_SZ) return {};
 
     size_t wchars = (bytes / sizeof(wchar_t)) + 1;
     std::wstring wstr(wchars, L'\0');
-    res = RegQueryValueExW(hKey, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(wstr.data()), &bytes);
-    if (res != ERROR_SUCCESS) return {};
+    DWORD readBytes = static_cast<DWORD>(wchars * sizeof(wchar_t));
+    res = RegQueryValueExW(hKey, valueName, nullptr, &type, reinterpret_cast<LPBYTE>(wstr.data()), &readBytes);
+    if (res != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) return {};
 
+    size_t actualWchars = std::min(wchars, static_cast<size_t>(readBytes / sizeof(wchar_t)));
+    wstr.resize(actualWchars);
     while (!wstr.empty() && wstr.back() == L'\0') {
         wstr.pop_back();
     }

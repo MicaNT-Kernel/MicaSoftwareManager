@@ -10,6 +10,8 @@
 #include <fstream>
 #include <cassert>
 #include <cstdlib>
+#include <cstring>
+#include <chrono>
 
 #define TEST_ASSERT(cond, msg) \
     do { \
@@ -191,10 +193,12 @@ void Test_Sideload_Inspector() {
         std::ofstream ofs(testPe, std::ios::binary);
         std::vector<uint8_t> dummyPe(1024, 0);
         dummyPe[0] = 0x4D; dummyPe[1] = 0x5A; // MZ
-        *reinterpret_cast<uint32_t*>(&dummyPe[0x3C]) = 0x80; // PE offset
+        uint32_t peOff = 0x80;
+        std::memcpy(&dummyPe[0x3C], &peOff, sizeof(peOff));
         dummyPe[0x80] = 'P'; dummyPe[0x81] = 'E'; dummyPe[0x82] = 0; dummyPe[0x83] = 0;
-        *reinterpret_cast<uint16_t*>(&dummyPe[0x84]) = 0x8664; // x64
-        ofs.write(reinterpret_cast<char*>(dummyPe.data()), dummyPe.size());
+        uint16_t machineX64 = 0x8664;
+        std::memcpy(&dummyPe[0x84], &machineX64, sizeof(machineX64));
+        ofs.write(reinterpret_cast<char*>(dummyPe.data()), static_cast<std::streamsize>(dummyPe.size()));
     }
 
     auto peResult = micamgr::SideloadInspector::inspectFile(testPe);
@@ -540,12 +544,13 @@ void Test_App_Icon_And_Detail_View() {
     TEST_ASSERT(ui.isInDetailView(), "Detail view opened after card body click");
     TEST_ASSERT(ui.selectedPackageId() == firstCard.second, "Selected package matches clicked card");
 
-    // 5. Test detail pin button toggles pinning
+    // 5. Test detail pin button toggles pinning (and restore state afterwards)
     std::string currentId = ui.selectedPackageId();
     bool initialPin = micamgr::MicaManager::instance().catalog().isPinned(currentId);
     bool pinClicked = ui.onMouseDown(pinBtn.x + 5, pinBtn.y + 5);
     TEST_ASSERT(pinClicked, "Pin button click handled in detail view");
     TEST_ASSERT(micamgr::MicaManager::instance().catalog().isPinned(currentId) != initialPin, "Package pin status toggled via detail view");
+    micamgr::MicaManager::instance().pinPackage(currentId, initialPin);
 
     // 6. Test switching tab resets detail view
     ui.setActiveTab(micamgr::ManagerTab::Library);
@@ -563,12 +568,130 @@ void Test_App_Icon_And_Detail_View() {
     std::cout << "[TEST] Suite 15: App Icon Extraction & Package Detail View PASSED.\n";
 }
 
+void Test_Hardening_Regressions() {
+    std::cout << "[TEST] Running Suite 16: Hardening & Security Regression Suite...\n";
+
+    // 1. Version comparison with pre-release, leading 'v', alpha suffixes, and huge numbers (must not hang or overflow)
+    TEST_ASSERT(micamgr::PackageHelper::compareVersions("v1.2.3", "1.2.3") == 0, "Leading 'v' prefix normalized");
+    TEST_ASSERT(micamgr::PackageHelper::compareVersions("1.0.0-rc1", "1.0.0") < 0, "Pre-release sorts before release");
+    TEST_ASSERT(micamgr::PackageHelper::compareVersions("1.0.0-alpha1", "1.0.0-beta1") < 0, "alpha < beta");
+    TEST_ASSERT(micamgr::PackageHelper::compareVersions("2026a", "2026b") < 0, "Alpha suffix terminates and compares");
+    TEST_ASSERT(micamgr::PackageHelper::compareVersions("9999999999999999999999999", "1.0.0") > 0, "Huge numeric segment saturates without UB");
+
+    // 2. JSON round-trip with escaped quotes, Windows backslashes, newlines, and braces inside strings
+    micamgr::PackageManifest tricky{};
+    tricky.id = "test.escaped.pkg";
+    tricky.name = "App \"Quoted\" {v2}";
+    tricky.version = "3.4.5";
+    tricky.vendor = "Barrer\\Labs";
+    tricky.description = "Path C:\\Program Files\\App\\bin {ok}\nLine 2";
+    tricky.category = micamgr::PackageCategory::Developer;
+    tricky.source = micamgr::PackageSource::MicaNative;
+    tricky.state = micamgr::InstallState::Installed;
+
+    std::string listJson = micamgr::PackageHelper::toManifestListJson({tricky});
+    auto parsedList = micamgr::PackageHelper::fromManifestListJson(listJson);
+    TEST_ASSERT(parsedList.size() == 1, "fromManifestListJson parses object containing braces in strings");
+    TEST_ASSERT(parsedList[0].name == tricky.name, "Escaped quotes and braces round-trip cleanly");
+    TEST_ASSERT(parsedList[0].vendor == tricky.vendor, "Backslashes round-trip cleanly");
+    TEST_ASSERT(parsedList[0].description == tricky.description, "Newlines and paths round-trip cleanly");
+
+    // Out-of-range state value must not produce invalid InstallState enum
+    auto badStatePkg = micamgr::PackageHelper::fromJson(R"({"id":"bad.state","state":9999})");
+    TEST_ASSERT(badStatePkg.has_value(), "fromJson handles out-of-range state safely");
+    TEST_ASSERT(badStatePkg->state == micamgr::InstallState::NotInstalled, "Out-of-range state falls back to NotInstalled");
+
+    // 3. SideloadInspector PE hardening: integer wraparound peOffset & unaligned odd peOffset & directory rejection
+    std::filesystem::path tempDir = std::filesystem::temp_directory_path() / "micamgr_hardening_test";
+    std::error_code ec;
+    std::filesystem::create_directories(tempDir, ec);
+
+    // 3a. Directory path must be rejected cleanly
+    auto dirRes = micamgr::SideloadInspector::inspectFile(tempDir);
+    TEST_ASSERT(!dirRes.valid, "inspectFile rejects directory path");
+
+    // 3b. PE with peOffset = 0xFFFFFFFC (wraparound OOB read regression)
+    std::filesystem::path wrapPe = tempDir / "wrap_pe.exe";
+    {
+        std::ofstream ofs(wrapPe, std::ios::binary);
+        std::vector<uint8_t> buf(128, 0);
+        buf[0] = 0x4D; buf[1] = 0x5A;
+        uint32_t badOff = 0xFFFFFFFCu;
+        std::memcpy(&buf[0x3C], &badOff, sizeof(badOff));
+        ofs.write(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    }
+    auto wrapRes = micamgr::SideloadInspector::inspectFile(wrapPe);
+    TEST_ASSERT(wrapRes.valid, "Wraparound peOffset handled safely without OOB read");
+    TEST_ASSERT(wrapRes.architecture == "x86", "Invalid wraparound peOffset keeps safe default architecture");
+
+    // 3c. PE with odd peOffset = 0x41 (misaligned uint16_t regression)
+    std::filesystem::path oddPe = tempDir / "odd_pe.exe";
+    {
+        std::ofstream ofs(oddPe, std::ios::binary);
+        std::vector<uint8_t> buf(128, 0);
+        buf[0] = 0x4D; buf[1] = 0x5A;
+        uint32_t oddOff = 0x41u;
+        std::memcpy(&buf[0x3C], &oddOff, sizeof(oddOff));
+        buf[0x41] = 'P'; buf[0x42] = 'E'; buf[0x43] = 0; buf[0x44] = 0;
+        uint16_t arm64 = 0xaa64;
+        std::memcpy(&buf[0x45], &arm64, sizeof(arm64));
+        ofs.write(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    }
+    auto oddRes = micamgr::SideloadInspector::inspectFile(oddPe);
+    TEST_ASSERT(oddRes.valid && oddRes.architecture == "arm64", "Odd peOffset decoded cleanly without unaligned UB");
+
+    // 4. Repository source save/load round-trip with backslashes and boolean states
+    auto& mgr = micamgr::MicaManager::instance();
+    micamgr::RepositorySource winPathSrc{
+        .id = "local-win-repo",
+        .name = "Local \"Mirror\" {Offline}",
+        .urlOrPath = "C:\\ProgramData\\MicaNT\\repo",
+        .type = "Local.Dir",
+        .isEnabled = false,
+        .isDefault = false
+    };
+    std::string msg;
+    TEST_ASSERT(mgr.addSource(winPathSrc, msg), "Added custom source with Windows backslash path");
+    mgr.loadSources();
+    bool verifiedSrc = false;
+    for (const auto& s : mgr.getSources()) {
+        if (s.id == "local-win-repo") {
+            TEST_ASSERT(s.name == winPathSrc.name, "Reloaded source name preserves escaped quotes/braces");
+            TEST_ASSERT(s.urlOrPath == winPathSrc.urlOrPath, "Reloaded source path preserves backslashes");
+            TEST_ASSERT(!s.isEnabled, "Reloaded source preserves enabled=false accurately");
+            verifiedSrc = true;
+            break;
+        }
+    }
+    TEST_ASSERT(verifiedSrc, "Custom Windows-path source persisted and reloaded accurately");
+    TEST_ASSERT(mgr.removeSource("local-win-repo", msg), "Cleaned up custom source");
+
+    // 5. UpdateReport default initialization check
+    micamgr::UpdateReport defaultReport{};
+    TEST_ASSERT(defaultReport.source == micamgr::PackageSource::Unknown, "UpdateReport.source default-initializes to Unknown");
+
+    std::filesystem::remove_all(tempDir, ec);
+    std::cout << "[TEST] Suite 16: Hardening & Security Regression Suite PASSED.\n";
+}
+
 int main() {
     std::cout << std::unitbuf;
     std::cout << "======================================================================\n";
     std::cout << "Mica Software Manager (micamgr) Verification Suite\n";
     std::cout << "Standard: ISO C++23 | Zero Dependencies | Clean-Room Provenance\n";
     std::cout << "======================================================================\n";
+
+    // Isolate config persistence to a temp directory so tests never pollute repo root or user profile
+    const std::filesystem::path testCfgDir = std::filesystem::temp_directory_path() / "micamgr_test_config_isolated";
+    std::error_code cfgEc;
+    std::filesystem::remove_all(testCfgDir, cfgEc);
+    std::filesystem::create_directories(testCfgDir, cfgEc);
+    const std::string cfgDirStr = testCfgDir.string();
+#if defined(_WIN32)
+    _putenv_s("MICAMGR_CONFIG_DIR", cfgDirStr.c_str());
+#else
+    setenv("MICAMGR_CONFIG_DIR", cfgDirStr.c_str(), 1);
+#endif
 
     // Configure test environment to dry-run (simulation) mode
     micamgr::MicaManager::instance().setDryRun(true);
@@ -603,9 +726,13 @@ int main() {
     Test_Real_Data_Ingestion_And_UI_Scroll();
     std::cout << "-> Starting Suite 15...\n";
     Test_App_Icon_And_Detail_View();
+    std::cout << "-> Starting Suite 16...\n";
+    Test_Hardening_Regressions();
+
+    std::filesystem::remove_all(testCfgDir, cfgEc);
 
     std::cout << "======================================================================\n";
-    std::cout << "ALL 15 MICA SOFTWARE MANAGER SUBSYSTEM TESTS PASSED (100% SUCCESS)\n";
+    std::cout << "ALL 16 MICA SOFTWARE MANAGER SUBSYSTEM TESTS PASSED (100% SUCCESS)\n";
     std::cout << "======================================================================\n";
 
     return 0;

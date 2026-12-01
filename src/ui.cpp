@@ -1,6 +1,7 @@
 #include <micamgr/ui.hpp>
 #include <micamgr/manager.hpp>
 #include <algorithm>
+#include <cctype>
 #include <iostream>
 
 #ifdef _WIN32
@@ -244,10 +245,10 @@ bool SoftwareManagerUI::onMouseDown(int x, int y) {
                 std::string log;
                 if (optPkg->state == InstallState::Installed) {
                     MicaManager::instance().uninstallPackage(selectedPackageId_, log);
-                    statusMessage_ = "Uninstalled " + selectedPackageId_;
+                    setStatusMessage("Uninstalled " + selectedPackageId_);
                 } else {
                     MicaManager::instance().installPackage(selectedPackageId_, log);
-                    statusMessage_ = "Installed " + selectedPackageId_;
+                    setStatusMessage("Installed " + selectedPackageId_);
                 }
                 updateFilteredPackages();
                 updateLayout(winWidth_, winHeight_);
@@ -257,7 +258,7 @@ bool SoftwareManagerUI::onMouseDown(int x, int y) {
         if (detailPinBtnBounds_.contains(x, y)) {
             bool currentlyPinned = MicaManager::instance().catalog().isPinned(selectedPackageId_);
             MicaManager::instance().pinPackage(selectedPackageId_, !currentlyPinned);
-            statusMessage_ = (!currentlyPinned ? "Pinned version: " : "Unpinned: ") + selectedPackageId_;
+            setStatusMessage((!currentlyPinned ? "Pinned version: " : "Unpinned: ") + selectedPackageId_);
             updateFilteredPackages();
             updateLayout(winWidth_, winHeight_);
             return true;
@@ -266,9 +267,9 @@ bool SoftwareManagerUI::onMouseDown(int x, int y) {
     }
 
     if (activeTab_ == ManagerTab::Library && updateAllBtnBounds_.contains(x, y)) {
-        statusMessage_ = "Updating all pending packages...";
+        setStatusMessage("Updating all pending packages...");
         auto reports = MicaManager::instance().upgradeAll();
-        statusMessage_ = "Updated " + std::to_string(reports.size()) + " packages.";
+        setStatusMessage("Updated " + std::to_string(reports.size()) + " packages.");
         updateFilteredPackages();
         updateLayout(winWidth_, winHeight_);
         return true;
@@ -282,13 +283,14 @@ bool SoftwareManagerUI::onMouseDown(int x, int y) {
             }
         }
         for (const auto& sc : sourceActionBounds_) {
+            const std::string srcId = sc.sourceId;
             if (sc.toggleBtnBounds.contains(x, y)) {
                 auto sources = MicaManager::instance().getSources();
                 for (const auto& s : sources) {
-                    if (s.id == sc.sourceId) {
+                    if (s.id == srcId) {
                         std::string msg;
-                        MicaManager::instance().setSourceEnabled(sc.sourceId, !s.isEnabled, msg);
-                        statusMessage_ = msg;
+                        MicaManager::instance().setSourceEnabled(srcId, !s.isEnabled, msg);
+                        setStatusMessage(msg);
                         updateFilteredPackages();
                         updateLayout(winWidth_, winHeight_);
                         return true;
@@ -297,11 +299,8 @@ bool SoftwareManagerUI::onMouseDown(int x, int y) {
             }
             if (sc.deleteBtnBounds.contains(x, y)) {
                 std::string msg;
-                if (MicaManager::instance().removeSource(sc.sourceId, msg)) {
-                    statusMessage_ = msg;
-                } else {
-                    statusMessage_ = msg;
-                }
+                (void)MicaManager::instance().removeSource(srcId, msg);
+                setStatusMessage(msg);
                 updateFilteredPackages();
                 updateLayout(winWidth_, winHeight_);
                 return true;
@@ -309,16 +308,17 @@ bool SoftwareManagerUI::onMouseDown(int x, int y) {
         }
     }
 
-    for (const auto& [btnRect, pkgId] : cardActionBounds_) {
+    for (const auto& [btnRect, pkgIdRef] : cardActionBounds_) {
         if (btnRect.contains(x, y)) {
+            const std::string pkgId = pkgIdRef;
             std::string log;
             auto optPkg = MicaManager::instance().getPackageDetails(pkgId);
             if (optPkg && optPkg->state == InstallState::Installed && activeTab_ == ManagerTab::Library) {
                 MicaManager::instance().uninstallPackage(pkgId, log);
-                statusMessage_ = "Uninstalled " + pkgId;
+                setStatusMessage("Uninstalled " + pkgId);
             } else {
                 MicaManager::instance().installPackage(pkgId, log);
-                statusMessage_ = "Installed " + pkgId;
+                setStatusMessage("Installed " + pkgId);
             }
             updateFilteredPackages();
             updateLayout(winWidth_, winHeight_);
@@ -326,8 +326,9 @@ bool SoftwareManagerUI::onMouseDown(int x, int y) {
         }
     }
 
-    for (const auto& [cardRect, pkgId] : cardClickBounds_) {
+    for (const auto& [cardRect, pkgIdRef] : cardClickBounds_) {
         if (cardRect.contains(x, y)) {
+            const std::string pkgId = pkgIdRef;
             selectPackage(pkgId);
             return true;
         }
@@ -343,6 +344,28 @@ void SoftwareManagerUI::onSearchInput(std::string_view text) {
 #ifdef _WIN32
 #include <shellapi.h>
 #include <unordered_map>
+
+static std::wstring utf8ToWideUi(std::string_view s) {
+    if (s.empty()) return {};
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (wlen <= 0) return {};
+    std::wstring out(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), wlen);
+    return out;
+}
+
+static std::string wideToUtf8Ui(std::wstring_view ws) {
+    if (ws.empty()) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+    if (len <= 0) return {};
+    std::string out(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), out.data(), len, nullptr, nullptr);
+    return out;
+}
+
+static void drawTextLineW(HDC hdc, int x, int y, std::wstring_view text) {
+    TextOutW(hdc, x, y, text.data(), static_cast<int>(text.size()));
+}
 
 struct CachedIcons {
     HICON smallIcon{nullptr};
@@ -503,13 +526,15 @@ static void freeGdiResources() {
     if (g_linePen) { DeleteObject(g_linePen); g_linePen = nullptr; }
 
     for (auto& [key, icons] : g_iconCache) {
-        if (icons.smallIcon) {
-            DestroyIcon(icons.smallIcon);
-            icons.smallIcon = nullptr;
+        HICON hSmall = icons.smallIcon;
+        HICON hLarge = icons.largeIcon;
+        icons.smallIcon = nullptr;
+        icons.largeIcon = nullptr;
+        if (hSmall) {
+            DestroyIcon(hSmall);
         }
-        if (icons.largeIcon && icons.largeIcon != icons.smallIcon) {
-            DestroyIcon(icons.largeIcon);
-            icons.largeIcon = nullptr;
+        if (hLarge && hLarge != hSmall) {
+            DestroyIcon(hLarge);
         }
     }
     g_iconCache.clear();
@@ -520,11 +545,16 @@ static HWND g_hIdEdit = nullptr;
 static HWND g_hNameEdit = nullptr;
 static HWND g_hUrlEdit = nullptr;
 static HWND g_hTypeEdit = nullptr;
+static HFONT g_hAddDlgFont = nullptr;
 
 static LRESULT CALLBACK AddSourceWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_CREATE: {
-            HFONT hFont = CreateFontW(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+            if (g_hAddDlgFont) {
+                DeleteObject(g_hAddDlgFont);
+                g_hAddDlgFont = nullptr;
+            }
+            g_hAddDlgFont = CreateFontW(14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
 
             CreateWindowW(L"STATIC", L"Source Identifier (alphanumeric ID):", WS_CHILD | WS_VISIBLE, 20, 15, 400, 18, hWnd, nullptr, nullptr, nullptr);
             g_hIdEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"custom-feed", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 20, 35, 400, 24, hWnd, (HMENU)101, nullptr, nullptr);
@@ -541,11 +571,11 @@ static LRESULT CALLBACK AddSourceWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPA
             CreateWindowW(L"BUTTON", L"Add Source", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 200, 235, 105, 30, hWnd, (HMENU)1001, nullptr, nullptr);
             CreateWindowW(L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 315, 235, 105, 30, hWnd, (HMENU)1002, nullptr, nullptr);
 
-            if (hFont) {
-                SendMessageW(g_hIdEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
-                SendMessageW(g_hNameEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
-                SendMessageW(g_hUrlEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
-                SendMessageW(g_hTypeEdit, WM_SETFONT, (WPARAM)hFont, TRUE);
+            if (g_hAddDlgFont) {
+                SendMessageW(g_hIdEdit, WM_SETFONT, (WPARAM)g_hAddDlgFont, TRUE);
+                SendMessageW(g_hNameEdit, WM_SETFONT, (WPARAM)g_hAddDlgFont, TRUE);
+                SendMessageW(g_hUrlEdit, WM_SETFONT, (WPARAM)g_hAddDlgFont, TRUE);
+                SendMessageW(g_hTypeEdit, WM_SETFONT, (WPARAM)g_hAddDlgFont, TRUE);
             }
             return 0;
         }
@@ -557,11 +587,10 @@ static LRESULT CALLBACK AddSourceWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPA
                 GetWindowTextW(g_hUrlEdit, urlBuf, 511);
                 GetWindowTextW(g_hTypeEdit, typeBuf, 63);
 
-                std::wstring wid(idBuf), wname(nameBuf), wurl(urlBuf), wtype(typeBuf);
-                std::string sid(wid.begin(), wid.end());
-                std::string sname(wname.begin(), wname.end());
-                std::string surl(wurl.begin(), wurl.end());
-                std::string stype(wtype.begin(), wtype.end());
+                std::string sid = wideToUtf8Ui(idBuf);
+                std::string sname = wideToUtf8Ui(nameBuf);
+                std::string surl = wideToUtf8Ui(urlBuf);
+                std::string stype = wideToUtf8Ui(typeBuf);
 
                 if (!sid.empty() && !sname.empty() && !surl.empty()) {
                     RepositorySource src{
@@ -599,6 +628,10 @@ static LRESULT CALLBACK AddSourceWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPA
             return 0;
         }
         case WM_DESTROY: {
+            if (g_hAddDlgFont) {
+                DeleteObject(g_hAddDlgFont);
+                g_hAddDlgFont = nullptr;
+            }
             HWND hPar = GetParent(hWnd);
             if (hPar && IsWindow(hPar)) EnableWindow(hPar, TRUE);
             g_hAddDlg = nullptr;
@@ -711,8 +744,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 
         case WM_LBUTTONDOWN: {
             if (g_ui) {
-                int x = LOWORD(lParam);
-                int y = HIWORD(lParam);
+                int x = static_cast<int>(static_cast<short>(LOWORD(lParam)));
+                int y = static_cast<int>(static_cast<short>(HIWORD(lParam)));
                 if (g_ui->onMouseDown(x, y)) {
                     InvalidateRect(hWnd, nullptr, FALSE);
                 }
@@ -726,6 +759,10 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
             GetClientRect(hWnd, &rc);
             int width = rc.right - rc.left;
             int height = rc.bottom - rc.top;
+            if (width <= 0 || height <= 0 || !g_ui) {
+                EndPaint(hWnd, &ps);
+                return 0;
+            }
 
             // Double buffered rendering
             HDC memDC = CreateCompatibleDC(hdc);
@@ -996,9 +1033,9 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
                 }
             } else if (g_ui->activeTab() == ManagerTab::Sideload) {
                 SetTextColor(memDC, RGB(230, 240, 255));
-                TextOutW(memDC, 24, 110, L"Sideload Inspector & Verification Sandbox", 42);
+                drawTextLineW(memDC, 24, 110, L"Sideload Inspector & Verification Sandbox");
                 SetTextColor(memDC, RGB(130, 150, 180));
-                TextOutW(memDC, 24, 135, L"Drop or inspect any .exe, .msix, .apk, or portable .zip bundle for FIPS SHA-256 integrity.", 91);
+                drawTextLineW(memDC, 24, 135, L"Drop or inspect any .exe, .msix, .apk, or portable .zip bundle for FIPS SHA-256 integrity.");
 
                 RECT dropBox{ 24, 170, width - 24, 380 };
                 HBRUSH dBrush = CreateSolidBrush(RGB(15, 22, 35));
@@ -1095,8 +1132,8 @@ static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lPara
 
             SetTextColor(memDC, RGB(120, 140, 170));
             SelectObject(memDC, g_subFont);
-            std::wstring wstat(g_ui->statusMessage().begin(), g_ui->statusMessage().end());
-            TextOutW(memDC, 16, height - 22, wstat.c_str(), static_cast<int>(wstat.size()));
+            std::wstring wstat = utf8ToWideUi(g_ui->statusMessage());
+            drawTextLineW(memDC, 16, height - 22, wstat);
 
             BitBlt(hdc, 0, 0, width, height, memDC, 0, 0, SRCCOPY);
 
@@ -1164,12 +1201,13 @@ int SoftwareManagerUI::runStandaloneWindow(int width, int height) {
     ShowWindow(hWnd, SW_SHOW);
     UpdateWindow(hWnd);
 
-    MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0)) {
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
+    MicaManager::instance().waitForAsyncScan();
     g_ui = nullptr;
     return static_cast<int>(msg.wParam);
 }

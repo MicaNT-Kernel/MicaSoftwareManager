@@ -5,11 +5,15 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# Compiler flags
+# Compiler flags (avoid hardcoding /O2 or -O3 so Debug and sanitizer builds work cleanly)
 if (MSVC)
-    add_compile_options(/W4 /permissive- /utf-8 /EHsc /O2)
+    add_compile_options(/W4 /permissive- /utf-8 /EHsc)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
 else()
-    add_compile_options(-Wall -Wextra -pedantic -Wno-missing-designated-field-initializers -O3)
+    add_compile_options(-Wall -Wextra -Wpedantic)
+    if (WIN32)
+        add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+    endif()
 endif()
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)

@@ -8,16 +8,16 @@
 namespace micamgr {
 
 struct InstalledAppInfo {
-    std::string displayName;
-    std::string displayVersion;
-    std::string publisher;
-    std::string installLocation;
-    std::string uninstallString;
-    std::string quietUninstallString;
-    std::string displayIcon;
+    std::string displayName{};
+    std::string displayVersion{};
+    std::string publisher{};
+    std::string installLocation{};
+    std::string uninstallString{};
+    std::string quietUninstallString{};
+    std::string displayIcon{};
     uint64_t estimatedSizeBytes{0};
     bool isSystemComponent{false};
-    std::string matchedPackageId;
+    std::string matchedPackageId{};
 };
 
 class RegistryScanner {

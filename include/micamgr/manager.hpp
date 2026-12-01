@@ -39,6 +39,9 @@ public:
     /// Starts an asynchronous system scan in a background worker thread.
     void startAsyncScan(std::function<void(size_t discoveredApps, size_t updatesCount)> onComplete = nullptr);
 
+    /// Waits for any in-flight asynchronous system scan to finish cleanly.
+    void waitForAsyncScan();
+
     /// Returns true if an asynchronous scan is currently underway.
     [[nodiscard]] bool isScanning() const noexcept;
 

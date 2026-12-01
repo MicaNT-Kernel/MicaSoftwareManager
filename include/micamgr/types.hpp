@@ -45,24 +45,24 @@ enum class Architecture {
 };
 
 struct PackageManifest {
-    std::string id;
-    std::string name;
-    std::string version;
-    std::string installedVersion;
-    std::string vendor;
-    std::string license;
-    std::string homepage;
-    std::string downloadUrl;
-    std::string sha256;
+    std::string id{};
+    std::string name{};
+    std::string version{};
+    std::string installedVersion{};
+    std::string vendor{};
+    std::string license{};
+    std::string homepage{};
+    std::string downloadUrl{};
+    std::string sha256{};
     std::string architecture{"x64"};
     PackageCategory category{PackageCategory::Utilities};
     PackageSource source{PackageSource::MicaNative};
-    std::string description;
+    std::string description{};
     std::string iconGlyph{"[PKG]"};
     std::string iconId{"Package"};
-    std::string iconPath;
+    std::string iconPath{};
     InstallState state{InstallState::NotInstalled};
-    std::string uninstallString;
+    std::string uninstallString{};
     uint64_t installSizeBytes{0};
     bool isPinned{false};
 
@@ -99,39 +99,39 @@ struct PackageManifest {
 
 struct SideloadInspectResult {
     bool valid{false};
-    std::string format; // "PE/Win32", "APK/AOSP", "MSIX", "ZIP"
-    std::string sha256;
+    std::string format{}; // "PE/Win32", "APK/AOSP", "MSIX", "ZIP"
+    std::string sha256{};
     uint64_t fileSizeBytes{0};
-    std::string architecture;
-    std::string appName;
-    std::string packageId;
-    std::string version;
-    std::string errorMessage;
+    std::string architecture{};
+    std::string appName{};
+    std::string packageId{};
+    std::string version{};
+    std::string errorMessage{};
 };
 
 struct CuratedStack {
-    std::string id;
-    std::string name;
-    std::string description;
-    std::string category;
-    std::vector<std::string> packageIds;
+    std::string id{};
+    std::string name{};
+    std::string description{};
+    std::string category{};
+    std::vector<std::string> packageIds{};
 };
 
 struct RepositorySource {
-    std::string id;
-    std::string name;
-    std::string urlOrPath;
+    std::string id{};
+    std::string name{};
+    std::string urlOrPath{};
     std::string type{"MicaNT.Native"};
     bool isEnabled{true};
     bool isDefault{false};
 };
 
 struct OfflineBundle {
-    std::string name;
+    std::string name{};
     std::string version{"1.0.0"};
-    std::string createdDate;
+    std::string createdDate{};
     std::string targetOs{"MicaNT / Windows NT"};
-    std::vector<PackageManifest> packages;
+    std::vector<PackageManifest> packages{};
 };
 
 } // namespace micamgr

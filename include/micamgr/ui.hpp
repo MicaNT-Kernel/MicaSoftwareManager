@@ -7,6 +7,7 @@
 #include <vector>
 #include <functional>
 #include <cstdint>
+#include <mutex>
 
 namespace micamgr {
 
@@ -69,8 +70,14 @@ public:
     bool onMouseDown(int x, int y);
     void onSearchInput(std::string_view text);
 
-    [[nodiscard]] const std::string& statusMessage() const noexcept { return statusMessage_; }
-    void setStatusMessage(std::string_view msg) { statusMessage_ = msg; }
+    [[nodiscard]] std::string statusMessage() const {
+        std::lock_guard lock(statusMutex_);
+        return statusMessage_;
+    }
+    void setStatusMessage(std::string_view msg) {
+        std::lock_guard lock(statusMutex_);
+        statusMessage_ = msg;
+    }
 
     void setOnAddSource(std::function<void()> cb) { onAddSource_ = std::move(cb); }
 
@@ -107,6 +114,7 @@ private:
     PackageCategory activeCategory_{PackageCategory::All};
     std::string searchQuery_;
     std::string selectedPackageId_;
+    mutable std::mutex statusMutex_;
     std::string statusMessage_{"Ready"};
     std::filesystem::path inspectedFile_;
     SideloadInspectResult inspectResult_;

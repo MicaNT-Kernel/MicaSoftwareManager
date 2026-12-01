@@ -1,6 +1,7 @@
 #include <micamgr/catalog.hpp>
 #include <micamgr/package.hpp>
 #include <algorithm>
+#include <cctype>
 
 namespace micamgr {
 

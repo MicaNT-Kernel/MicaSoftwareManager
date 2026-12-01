@@ -11,13 +11,13 @@
 namespace micamgr {
 
 struct UpdateReport {
-    std::string packageId;
-    std::string name;
-    std::string currentVersion;
-    std::string newVersion;
-    PackageSource source;
+    std::string packageId{};
+    std::string name{};
+    std::string currentVersion{};
+    std::string newVersion{};
+    PackageSource source{PackageSource::Unknown};
     bool success{false};
-    std::string message;
+    std::string message{};
 };
 
 class UpdateEngine {

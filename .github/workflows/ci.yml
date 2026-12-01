@@ -1,0 +1,91 @@
+name: MicaSoftwareManager CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }} (${{ matrix.build_type }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: "Windows (MSVC)"
+            os: windows-latest
+            build_type: Release
+            generator: ""
+            cxx: ""
+            cxx_flags: ""
+            linker_flags: ""
+            sanitizers: false
+          - name: "Windows (MSVC)"
+            os: windows-latest
+            build_type: Debug
+            generator: ""
+            cxx: ""
+            cxx_flags: ""
+            linker_flags: ""
+            sanitizers: false
+          - name: "Linux (GCC)"
+            os: ubuntu-latest
+            build_type: Release
+            generator: "-G Ninja"
+            cxx: "g++"
+            cxx_flags: ""
+            linker_flags: ""
+            sanitizers: false
+          - name: "Linux (GCC)"
+            os: ubuntu-latest
+            build_type: Debug
+            generator: "-G Ninja"
+            cxx: "g++"
+            cxx_flags: ""
+            linker_flags: ""
+            sanitizers: false
+          - name: "Linux (Clang ASan+UBSan+LSan)"
+            os: ubuntu-latest
+            build_type: Debug
+            generator: "-G Ninja"
+            cxx: "clang++"
+            cxx_flags: "-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined"
+            linker_flags: "-fsanitize=address,undefined"
+            sanitizers: true
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build g++ clang
+
+      - name: Configure CMake (Windows)
+        if: runner.os == 'Windows'
+        run: >
+          cmake -B build
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+
+      - name: Configure CMake (Linux)
+        if: runner.os == 'Linux'
+        run: >
+          cmake -B build ${{ matrix.generator }}
+          -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DCMAKE_CXX_FLAGS="${{ matrix.cxx_flags }}"
+          -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.linker_flags }}"
+
+      - name: Build MicaSoftwareManager
+        run: cmake --build build --config ${{ matrix.build_type }}
+
+      - name: Run Test Suite
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:abort_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build --output-on-failure -C ${{ matrix.build_type }}

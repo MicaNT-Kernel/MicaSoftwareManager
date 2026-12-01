@@ -26,7 +26,7 @@ public:
     }
 
     void update(const uint8_t* data, size_t length) {
-        len_ += length * 8;
+        len_ += static_cast<uint64_t>(length) * 8ULL;
         for (size_t i = 0; i < length; ++i) {
             buf_[bufLen_++] = data[i];
             if (bufLen_ == 64) {
@@ -129,13 +129,14 @@ std::string SideloadInspector::computeSha256(const std::filesystem::path& filePa
 SideloadInspectResult SideloadInspector::inspectFile(const std::filesystem::path& filePath) {
     SideloadInspectResult res;
     std::error_code ec;
-    if (!std::filesystem::exists(filePath, ec)) {
+    if (!std::filesystem::exists(filePath, ec) || !std::filesystem::is_regular_file(filePath, ec)) {
         res.valid = false;
-        res.errorMessage = "File does not exist: " + filePath.string();
+        res.errorMessage = "File does not exist or is not a regular file: " + filePath.string();
         return res;
     }
 
-    res.fileSizeBytes = std::filesystem::file_size(filePath, ec);
+    auto fsize = std::filesystem::file_size(filePath, ec);
+    res.fileSizeBytes = ec ? 0ULL : static_cast<uint64_t>(fsize);
     res.sha256 = computeSha256(filePath);
     res.appName = filePath.stem().string();
 
@@ -163,11 +164,18 @@ SideloadInspectResult SideloadInspector::inspectFile(const std::filesystem::path
         res.architecture = "x86";
 
         if (bytesRead >= 0x40) {
-            uint32_t peOffset = *reinterpret_cast<uint32_t*>(&header[0x3C]);
-            if (peOffset + 6 <= static_cast<uint32_t>(bytesRead)) {
+            const uint32_t peOffset =
+                static_cast<uint32_t>(header[0x3C]) |
+                (static_cast<uint32_t>(header[0x3D]) << 8) |
+                (static_cast<uint32_t>(header[0x3E]) << 16) |
+                (static_cast<uint32_t>(header[0x3F]) << 24);
+            const uint32_t avail = static_cast<uint32_t>(bytesRead);
+            if (peOffset <= avail && (avail - peOffset) >= 6U) {
                 if (header[peOffset] == 'P' && header[peOffset + 1] == 'E' &&
                     header[peOffset + 2] == 0 && header[peOffset + 3] == 0) {
-                    uint16_t machine = *reinterpret_cast<uint16_t*>(&header[peOffset + 4]);
+                    const uint16_t machine = static_cast<uint16_t>(
+                        static_cast<uint16_t>(header[peOffset + 4]) |
+                        (static_cast<uint16_t>(header[peOffset + 5]) << 8));
                     if (machine == 0x8664) res.architecture = "x64";
                     else if (machine == 0xaa64) res.architecture = "arm64";
                     else if (machine == 0x014c) res.architecture = "x86";

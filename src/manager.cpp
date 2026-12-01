@@ -5,12 +5,77 @@
 #include <fstream>
 #include <chrono>
 #include <ctime>
+#include <cctype>
+#include <cstdlib>
+
+namespace {
+
+std::string getEnvVar(const char* name) {
+#if defined(_MSC_VER)
+    char* raw = nullptr;
+    size_t len = 0;
+    if (_dupenv_s(&raw, &len, name) == 0 && raw != nullptr) {
+        std::string val(raw);
+        std::free(raw);
+        return val;
+    }
+    return {};
+#else
+    const char* raw = std::getenv(name);
+    return (raw && *raw) ? std::string(raw) : std::string{};
+#endif
+}
+
+std::string escapeJsonStr(std::string_view str) {
+    std::string out;
+    out.reserve(str.size() + 8);
+    for (char c : str) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else out.push_back(c);
+    }
+    return out;
+}
+
+std::string unescapeJsonStr(std::string_view str) {
+    std::string out;
+    out.reserve(str.size());
+    for (size_t i = 0; i < str.size(); ++i) {
+        if (str[i] == '\\' && i + 1 < str.size()) {
+            char next = str[++i];
+            if (next == '"') out.push_back('"');
+            else if (next == '\\') out.push_back('\\');
+            else if (next == 'n') out.push_back('\n');
+            else if (next == 'r') out.push_back('\r');
+            else if (next == 't') out.push_back('\t');
+            else if (next == '/') out.push_back('/');
+            else out.push_back(next);
+        } else {
+            out.push_back(str[i]);
+        }
+    }
+    return out;
+}
+
+} // namespace
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+
+static std::wstring utf8ToWide(std::string_view s) {
+    if (s.empty()) return {};
+    int len = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (len <= 0) return {};
+    std::wstring out(static_cast<size_t>(len), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), len);
+    return out;
+}
 
 static bool runProcessSilently(const std::wstring& cmdLine, int& outExitCode, std::string& outError) {
     STARTUPINFOW si{};
@@ -76,9 +141,16 @@ MicaManager::~MicaManager() {
 }
 
 static std::filesystem::path getPinsConfigPath() {
+    std::string cfgOverride = getEnvVar("MICAMGR_CONFIG_DIR");
+    if (!cfgOverride.empty()) {
+        std::filesystem::path p(cfgOverride);
+        std::error_code ec;
+        std::filesystem::create_directories(p, ec);
+        return p / "micamgr_pins.json";
+    }
 #ifdef _WIN32
-    const char* localApp = std::getenv("LOCALAPPDATA");
-    if (localApp && *localApp) {
+    std::string localApp = getEnvVar("LOCALAPPDATA");
+    if (!localApp.empty()) {
         std::filesystem::path p = std::filesystem::path(localApp) / "MicaNT";
         std::error_code ec;
         std::filesystem::create_directories(p, ec);
@@ -89,19 +161,32 @@ static std::filesystem::path getPinsConfigPath() {
 }
 
 void MicaManager::initialize() {
+    std::lock_guard lock(mutex_);
     if (initialized_) return;
     catalog_.seedDefaults();
 
     // Robust JSON pin loading (supports single-line, multi-line, formatted or unformatted JSON)
     std::filesystem::path pinPath = getPinsConfigPath();
-    if (std::filesystem::exists(pinPath)) {
+    std::error_code ec;
+    if (std::filesystem::exists(pinPath, ec)) {
         std::ifstream ifs(pinPath);
         std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
         size_t pos = 0;
         while ((pos = content.find('"', pos)) != std::string::npos) {
-            size_t endQuote = content.find('"', pos + 1);
-            if (endQuote == std::string::npos) break;
-            std::string token = content.substr(pos + 1, endQuote - pos - 1);
+            size_t endQuote = pos + 1;
+            bool escaped = false;
+            while (endQuote < content.size()) {
+                if (escaped) {
+                    escaped = false;
+                } else if (content[endQuote] == '\\') {
+                    escaped = true;
+                } else if (content[endQuote] == '"') {
+                    break;
+                }
+                ++endQuote;
+            }
+            if (endQuote >= content.size()) break;
+            std::string token = unescapeJsonStr(std::string_view(content).substr(pos + 1, endQuote - pos - 1));
             token.erase(0, token.find_first_not_of(" \t\r\n"));
             auto last = token.find_last_not_of(" \t\r\n");
             if (last != std::string::npos) token.erase(last + 1);
@@ -209,6 +294,12 @@ void MicaManager::startAsyncScan(std::function<void(size_t, size_t)> onComplete)
     });
 }
 
+void MicaManager::waitForAsyncScan() {
+    if (scanThread_.joinable()) {
+        scanThread_.join();
+    }
+}
+
 bool MicaManager::isScanning() const noexcept {
     return isScanning_.load();
 }
@@ -226,7 +317,7 @@ bool MicaManager::installPackage(std::string_view packageId, std::string& outMes
     ss << "[MicaManager] Source: " << pkg.sourceToString() << " | Target Arch: " << pkg.architecture << "\n";
     ss << "[MicaManager] SHA-256 Checksum: " << pkg.sha256 << "\n";
 
-    bool isSimulated = dryRun_ || (std::getenv("MICAMGR_DRY_RUN") != nullptr);
+    bool isSimulated = dryRun_ || !getEnvVar("MICAMGR_DRY_RUN").empty();
     bool execSuccess = true;
 
     if (isSimulated) {
@@ -234,7 +325,7 @@ bool MicaManager::installPackage(std::string_view packageId, std::string& outMes
     } else if (pkg.source == PackageSource::WinGet) {
         ss << "[MicaManager] Executing WinGet non-interactive silent provisioning...\n";
 #ifdef _WIN32
-        std::wstring wingetCmd = L"winget.exe install --id " + std::wstring(pkg.id.begin(), pkg.id.end()) +
+        std::wstring wingetCmd = L"winget.exe install --id " + utf8ToWide(pkg.id) +
                                  L" --exact --silent --accept-source-agreements --accept-package-agreements";
         int exitCode = 0;
         std::string errStr;
@@ -289,23 +380,24 @@ bool MicaManager::installPackage(std::string_view packageId, std::string& outMes
 bool MicaManager::uninstallPackage(std::string_view packageId, std::string& outMessage) {
     auto optPkg = catalog_.findById(packageId);
 
-    // Look for matching installed application in registry inventory
-    const InstalledAppInfo* foundApp = nullptr;
-    for (const auto& app : installedApps_) {
-        if (app.matchedPackageId == packageId || app.displayName == packageId) {
-            foundApp = &app;
-            break;
+    // Look for matching installed application in registry inventory (thread-safe snapshot copy)
+    std::optional<InstalledAppInfo> foundApp;
+    {
+        std::lock_guard lock(mutex_);
+        for (const auto& app : installedApps_) {
+            if (app.matchedPackageId == packageId || app.displayName == packageId) {
+                foundApp = app;
+                break;
+            }
         }
     }
 
-    bool isSimulated = dryRun_ || (std::getenv("MICAMGR_DRY_RUN") != nullptr);
+    bool isSimulated = dryRun_ || !getEnvVar("MICAMGR_DRY_RUN").empty();
     if (!isSimulated && foundApp && (!foundApp->quietUninstallString.empty() || !foundApp->uninstallString.empty())) {
         std::string uninstCmd = foundApp->quietUninstallString.empty() ? foundApp->uninstallString : foundApp->quietUninstallString;
 #ifdef _WIN32
-        int len = MultiByteToWideChar(CP_UTF8, 0, uninstCmd.c_str(), -1, nullptr, 0);
-        if (len > 0) {
-            std::wstring wcmd(len, L'\0');
-            MultiByteToWideChar(CP_UTF8, 0, uninstCmd.c_str(), -1, wcmd.data(), len);
+        std::wstring wcmd = utf8ToWide(uninstCmd);
+        if (!wcmd.empty()) {
             int exitCode = 0;
             std::string err;
             bool ran = runProcessSilently(wcmd, exitCode, err);
@@ -368,7 +460,7 @@ bool MicaManager::pinPackage(std::string_view packageId, bool pin) {
             ofs << "[\n";
             auto pinned = catalog_.pinnedPackages();
             for (size_t i = 0; i < pinned.size(); ++i) {
-                ofs << "  \"" << pinned[i].id << "\"" << (i + 1 < pinned.size() ? ",\n" : "\n");
+                ofs << "  \"" << escapeJsonStr(pinned[i].id) << "\"" << (i + 1 < pinned.size() ? ",\n" : "\n");
             }
             ofs << "]\n";
         }
@@ -530,9 +622,16 @@ bool MicaManager::importBundle(const std::filesystem::path& bundleDir, std::stri
 }
 
 static std::filesystem::path getSourcesConfigPath() {
+    std::string cfgOverride = getEnvVar("MICAMGR_CONFIG_DIR");
+    if (!cfgOverride.empty()) {
+        std::filesystem::path p(cfgOverride);
+        std::error_code ec;
+        std::filesystem::create_directories(p, ec);
+        return p / "micamgr_sources.json";
+    }
 #ifdef _WIN32
-    const char* localApp = std::getenv("LOCALAPPDATA");
-    if (localApp && *localApp) {
+    std::string localApp = getEnvVar("LOCALAPPDATA");
+    if (!localApp.empty()) {
         std::filesystem::path p = std::filesystem::path(localApp) / "MicaNT";
         std::error_code ec;
         std::filesystem::create_directories(p, ec);
@@ -573,40 +672,86 @@ void MicaManager::loadSources() {
     });
 
     std::filesystem::path p = getSourcesConfigPath();
-    if (!std::filesystem::exists(p)) return;
+    std::error_code ec;
+    if (!std::filesystem::exists(p, ec)) return;
 
     std::ifstream ifs(p);
     if (!ifs) return;
     std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
 
-    size_t objStart = 0;
-    while ((objStart = content.find('{', objStart)) != std::string::npos) {
-        size_t objEnd = content.find('}', objStart);
-        if (objEnd == std::string::npos) break;
-        std::string chunk = content.substr(objStart, objEnd - objStart + 1);
+    bool inStr = false;
+    bool esc = false;
+    int depth = 0;
+    size_t objStart = std::string::npos;
+
+    for (size_t idx = 0; idx < content.size(); ++idx) {
+        char c = content[idx];
+        if (inStr) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') inStr = false;
+            continue;
+        }
+        if (c == '"') { inStr = true; continue; }
+        if (c == '{') {
+            if (depth == 0) objStart = idx;
+            ++depth;
+            continue;
+        }
+        if (c != '}' || depth == 0) continue;
+        --depth;
+        if (depth != 0 || objStart == std::string::npos) continue;
+
+        std::string_view chunk(content.data() + objStart, idx - objStart + 1);
+        objStart = std::string::npos;
 
         auto extractStr = [&](std::string_view key) -> std::string {
             std::string pat = "\"" + std::string(key) + "\"";
-            size_t kpos = chunk.find(pat);
-            if (kpos == std::string::npos) return {};
-            size_t colon = chunk.find(':', kpos + pat.size());
-            if (colon == std::string::npos) return {};
-            size_t q1 = chunk.find('"', colon);
-            if (q1 == std::string::npos) return {};
-            size_t q2 = chunk.find('"', q1 + 1);
-            if (q2 == std::string::npos) return {};
-            return chunk.substr(q1 + 1, q2 - q1 - 1);
+            size_t searchPos = 0;
+            while (searchPos < chunk.size()) {
+                size_t kpos = chunk.find(pat, searchPos);
+                if (kpos == std::string_view::npos) return {};
+                size_t after = chunk.find_first_not_of(" \t\r\n", kpos + pat.size());
+                if (after == std::string_view::npos || chunk[after] != ':') {
+                    searchPos = kpos + pat.size();
+                    continue;
+                }
+                size_t q1 = chunk.find('"', after + 1);
+                if (q1 == std::string_view::npos) return {};
+                bool sEsc = false;
+                for (size_t q2 = q1 + 1; q2 < chunk.size(); ++q2) {
+                    if (sEsc) sEsc = false;
+                    else if (chunk[q2] == '\\') sEsc = true;
+                    else if (chunk[q2] == '"') {
+                        return unescapeJsonStr(chunk.substr(q1 + 1, q2 - q1 - 1));
+                    }
+                }
+                return {};
+            }
+            return {};
         };
 
         auto extractBool = [&](std::string_view key, bool defVal) -> bool {
             std::string pat = "\"" + std::string(key) + "\"";
-            size_t kpos = chunk.find(pat);
-            if (kpos == std::string::npos) return defVal;
-            size_t colon = chunk.find(':', kpos + pat.size());
-            if (colon == std::string::npos) return defVal;
-            std::string rest = chunk.substr(colon + 1);
-            if (rest.find("true") < rest.find("false")) return true;
-            if (rest.find("false") != std::string::npos) return false;
+            size_t searchPos = 0;
+            while (searchPos < chunk.size()) {
+                size_t kpos = chunk.find(pat, searchPos);
+                if (kpos == std::string_view::npos) return defVal;
+                size_t after = chunk.find_first_not_of(" \t\r\n", kpos + pat.size());
+                if (after == std::string_view::npos || chunk[after] != ':') {
+                    searchPos = kpos + pat.size();
+                    continue;
+                }
+                size_t valStart = chunk.find_first_not_of(" \t\r\n", after + 1);
+                if (valStart == std::string_view::npos) return defVal;
+                size_t valEnd = chunk.find_first_of(",}\r\n \t]", valStart);
+                std::string_view val = (valEnd == std::string_view::npos)
+                    ? chunk.substr(valStart)
+                    : chunk.substr(valStart, valEnd - valStart);
+                if (val == "true") return true;
+                if (val == "false") return false;
+                return defVal;
+            }
             return defVal;
         };
 
@@ -632,7 +777,6 @@ void MicaManager::loadSources() {
                 sources_.push_back(std::move(custom));
             }
         }
-        objStart = objEnd + 1;
     }
 }
 
@@ -646,10 +790,10 @@ bool MicaManager::saveSources() {
     for (size_t i = 0; i < sources_.size(); ++i) {
         const auto& s = sources_[i];
         ofs << "  {\n";
-        ofs << "    \"id\": \"" << s.id << "\",\n";
-        ofs << "    \"name\": \"" << s.name << "\",\n";
-        ofs << "    \"url\": \"" << s.urlOrPath << "\",\n";
-        ofs << "    \"type\": \"" << s.type << "\",\n";
+        ofs << "    \"id\": \"" << escapeJsonStr(s.id) << "\",\n";
+        ofs << "    \"name\": \"" << escapeJsonStr(s.name) << "\",\n";
+        ofs << "    \"url\": \"" << escapeJsonStr(s.urlOrPath) << "\",\n";
+        ofs << "    \"type\": \"" << escapeJsonStr(s.type) << "\",\n";
         ofs << "    \"enabled\": " << (s.isEnabled ? "true" : "false") << ",\n";
         ofs << "    \"default\": " << (s.isDefault ? "true" : "false") << "\n";
         ofs << "  }" << (i + 1 < sources_.size() ? ",\n" : "\n");
