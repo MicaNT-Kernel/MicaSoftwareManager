@@ -601,10 +601,10 @@ static LRESULT CALLBACK AddSourceWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPA
                         .isEnabled = true,
                         .isDefault = false
                     };
-                    std::string msg;
-                    MicaManager::instance().addSource(src, msg);
+                    std::string statusMsg;
+                    MicaManager::instance().addSource(src, statusMsg);
                     if (g_ui) {
-                        g_ui->setStatusMessage(msg);
+                        g_ui->setStatusMessage(statusMsg);
                         g_ui->updateFilteredPackages();
                         HWND hPar = GetParent(hWnd);
                         if (hPar && IsWindow(hPar)) {

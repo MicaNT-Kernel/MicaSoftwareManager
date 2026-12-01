@@ -218,6 +218,23 @@ static std::string sanitizePackageId(std::string_view name) {
 void MicaManager::refreshInstalledApps() {
     auto apps = RegistryScanner::scanInstalledApps();
     std::lock_guard lock(mutex_);
+    auto allCatalogPkgs = catalog_.allPackages();
+    std::vector<PackageManifest> canonicalCatalogPkgs;
+    canonicalCatalogPkgs.reserve(allCatalogPkgs.size());
+    for (const auto& p : allCatalogPkgs) {
+        if (p.id.rfind("installed.", 0) != 0) {
+            canonicalCatalogPkgs.push_back(p);
+        }
+    }
+    // Correlate discovered registry entries to existing catalog packages before update check & ingestion
+    for (auto& app : apps) {
+        if (app.matchedPackageId.empty()) {
+            std::string matched = RegistryScanner::matchToCatalogId(app.displayName, canonicalCatalogPkgs);
+            if (!matched.empty()) {
+                app.matchedPackageId = std::move(matched);
+            }
+        }
+    }
     installedApps_ = std::move(apps);
     UpdateEngine::checkForUpdates(catalog_, installedApps_);
 
