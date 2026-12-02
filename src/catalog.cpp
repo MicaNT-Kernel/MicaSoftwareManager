@@ -350,6 +350,9 @@ void Catalog::seedDefaults() {
 }
 
 void Catalog::addOrUpdatePackage(const PackageManifest& pkg) {
+    if (!PackageHelper::isValidPackageId(pkg.id)) {
+        return;
+    }
     std::lock_guard lock(mutex_);
     for (auto& existing : packages_) {
         if (existing.id == pkg.id) {

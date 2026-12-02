@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
+#include <random>
 
 #define TEST_ASSERT(cond, msg) \
     do { \
@@ -621,8 +622,8 @@ void Test_Hardening_Regressions() {
         ofs.write(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
     }
     auto wrapRes = micamgr::SideloadInspector::inspectFile(wrapPe);
-    TEST_ASSERT(wrapRes.valid, "Wraparound peOffset handled safely without OOB read");
-    TEST_ASSERT(wrapRes.architecture == "x86", "Invalid wraparound peOffset keeps safe default architecture");
+    TEST_ASSERT(!wrapRes.valid, "Wraparound peOffset must be rejected cleanly without OOB read");
+    TEST_ASSERT(!wrapRes.errorMessage.empty(), "Wraparound peOffset reports diagnostic error");
 
     // 3c. PE with odd peOffset = 0x41 (misaligned uint16_t regression)
     std::filesystem::path oddPe = tempDir / "odd_pe.exe";
@@ -672,6 +673,358 @@ void Test_Hardening_Regressions() {
 
     std::filesystem::remove_all(tempDir, ec);
     std::cout << "[TEST] Suite 16: Hardening & Security Regression Suite PASSED.\n";
+}
+
+void Test_Wave9_Malformed_PE32_PE32Plus_Fuzz() {
+    std::cout << "[TEST] Running Suite 17: Wave-9 Malformed PE32/PE32+ & Section Table Fuzz Suite...\n";
+
+    auto writeLe16 = [](std::vector<uint8_t>& b, size_t off, uint16_t v) {
+        b[off] = static_cast<uint8_t>(v & 0xFFu);
+        b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    };
+    auto writeLe32 = [](std::vector<uint8_t>& b, size_t off, uint32_t v) {
+        b[off] = static_cast<uint8_t>(v & 0xFFu);
+        b[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+        b[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        b[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    };
+
+    auto makeValidPe = [&](bool pe32Plus, uint16_t numSec) {
+        const uint32_t peOff = 0x80u;
+        const uint16_t optSize = pe32Plus ? 240u : 224u;
+        const size_t secTableOff = peOff + 24u + optSize;
+        const size_t headersEnd = secTableOff + static_cast<size_t>(numSec) * 40u;
+        const size_t rawBase = ((headersEnd + 511u) / 512u) * 512u;
+        std::vector<uint8_t> img(rawBase + static_cast<size_t>(numSec) * 512u, 0);
+        img[0] = 'M'; img[1] = 'Z';
+        writeLe32(img, 0x3C, peOff);
+        img[peOff] = 'P'; img[peOff + 1] = 'E'; img[peOff + 2] = 0; img[peOff + 3] = 0;
+        writeLe16(img, peOff + 4, pe32Plus ? 0x8664u : 0x014Cu);
+        writeLe16(img, peOff + 6, numSec);
+        writeLe16(img, peOff + 20, optSize);
+        writeLe16(img, peOff + 24, pe32Plus ? 0x020Bu : 0x010Bu);
+        for (uint16_t s = 0; s < numSec; ++s) {
+            const size_t so = secTableOff + static_cast<size_t>(s) * 40u;
+            writeLe32(img, so + 8, 0x1000u);  // VirtualSize
+            writeLe32(img, so + 12, 0x1000u * static_cast<uint32_t>(s + 1)); // VirtualAddress
+            writeLe32(img, so + 16, 512u);    // SizeOfRawData
+            writeLe32(img, so + 20, static_cast<uint32_t>(rawBase + static_cast<size_t>(s) * 512u)); // PointerToRawData
+        }
+        return img;
+    };
+
+    // 1. Valid PE32 and PE32+ baselines
+    {
+        auto pe32 = makeValidPe(false, 2);
+        auto info32 = micamgr::SideloadInspector::parsePeHeaders(pe32);
+        TEST_ASSERT(info32.valid && !info32.isPe32Plus && info32.architecture == "x86" && info32.sectionCount == 2,
+                    "Valid PE32 with 2 sections accepted");
+
+        auto pe64 = makeValidPe(true, 3);
+        auto info64 = micamgr::SideloadInspector::parsePeHeaders(pe64);
+        TEST_ASSERT(info64.valid && info64.isPe32Plus && info64.architecture == "x64" && info64.sectionCount == 3,
+                    "Valid PE32+ with 3 sections accepted");
+    }
+
+    // 2. Truncated DOS & NT headers
+    {
+        std::vector<uint8_t> tiny = {'M', 'Z', 0x90, 0x00};
+        TEST_ASSERT(!micamgr::SideloadInspector::parsePeHeaders(tiny).valid, "4-byte truncated DOS header rejected");
+
+        auto overlapDos = makeValidPe(true, 1);
+        writeLe32(overlapDos, 0x3C, 0x20u); // e_lfanew < 64 overlaps DOS header
+        TEST_ASSERT(!micamgr::SideloadInspector::parsePeHeaders(overlapDos).valid, "e_lfanew overlapping DOS header rejected");
+
+        auto wrapLfanew = makeValidPe(true, 1);
+        writeLe32(wrapLfanew, 0x3C, 0xFFFFFFFFu);
+        TEST_ASSERT(!micamgr::SideloadInspector::parsePeHeaders(wrapLfanew).valid, "e_lfanew=0xFFFFFFFF wraparound rejected");
+
+        auto truncNt = makeValidPe(true, 1);
+        truncNt.resize(0x80u + 12u); // Truncated mid-COFF
+        TEST_ASSERT(!micamgr::SideloadInspector::parsePeHeaders(truncNt).valid, "Truncated NT/COFF header rejected");
+
+        auto badSig = makeValidPe(true, 1);
+        badSig[0x80u] = 'N';
+        TEST_ASSERT(!micamgr::SideloadInspector::parsePeHeaders(badSig).valid, "Corrupt PE signature rejected");
+    }
+
+    // 3. Huge/wrapping optional header & section count bombs
+    {
+        auto hugeSections = makeValidPe(true, 1);
+        writeLe16(hugeSections, 0x80u + 6, 0xFFFFu);
+        TEST_ASSERT(!micamgr::SideloadInspector::parsePeHeaders(hugeSections).valid, "NumberOfSections=0xFFFF rejected");
+
+        auto over96 = makeValidPe(true, 1);
+        writeLe16(over96, 0x80u + 6, 97u);
+        TEST_ASSERT(!micamgr::SideloadInspector::parsePeHeaders(over96).valid, "NumberOfSections=97 (>96 limit) rejected");
+
+        auto hugeOpt = makeValidPe(true, 1);
+        writeLe16(hugeOpt, 0x80u + 20, 0xFFFFu);
+        TEST_ASSERT(!micamgr::SideloadInspector::parsePeHeaders(hugeOpt).valid, "SizeOfOptionalHeader=0xFFFF OOB rejected");
+
+        auto badOptMagic = makeValidPe(true, 1);
+        writeLe16(badOptMagic, 0x80u + 24, 0xDEADu);
+        TEST_ASSERT(!micamgr::SideloadInspector::parsePeHeaders(badOptMagic).valid, "Invalid OptionalHeader magic rejected");
+
+        auto truncPe32Plus = makeValidPe(true, 0);
+        writeLe16(truncPe32Plus, 0x80u + 20, 64u); // < 112 required for PE32+
+        TEST_ASSERT(!micamgr::SideloadInspector::parsePeHeaders(truncPe32Plus).valid, "Truncated PE32+ optional header rejected");
+    }
+
+    // 4. Section table wraparound, header overlap, past-EOF, and overlapping sections
+    {
+        auto secBase = makeValidPe(true, 2);
+        const size_t sec0 = 0x80u + 24u + 240u;
+        const size_t sec1 = sec0 + 40u;
+
+        // 4a. VirtualAddress + VirtualSize 32-bit wraparound
+        auto rvaWrap = secBase;
+        writeLe32(rvaWrap, sec0 + 8, 0x2000u);
+        writeLe32(rvaWrap, sec0 + 12, 0xFFFFF000u);
+        TEST_ASSERT(!micamgr::SideloadInspector::parsePeHeaders(rvaWrap).valid, "Section VirtualAddress wraparound rejected");
+
+        // 4b. PointerToRawData + SizeOfRawData 32-bit wraparound
+        auto rawWrap = secBase;
+        writeLe32(rawWrap, sec0 + 16, 0x2000u);
+        writeLe32(rawWrap, sec0 + 20, 0xFFFFF000u);
+        TEST_ASSERT(!micamgr::SideloadInspector::parsePeHeaders(rawWrap).valid, "Section PointerToRawData wraparound rejected");
+
+        // 4c. Section raw data overlapping headers
+        auto hdrOverlap = secBase;
+        writeLe32(hdrOverlap, sec0 + 20, 0x40u);
+        TEST_ASSERT(!micamgr::SideloadInspector::parsePeHeaders(hdrOverlap).valid, "Section overlapping PE headers rejected");
+
+        // 4d. Section extending past EOF
+        auto pastEof = secBase;
+        writeLe32(pastEof, sec1 + 16, 4096u);
+        TEST_ASSERT(!micamgr::SideloadInspector::parsePeHeaders(pastEof).valid, "Section extending past EOF rejected");
+
+        // 4e. Two sections with overlapping raw file ranges
+        auto secOverlap = secBase;
+        const uint32_t sec0Ptr = static_cast<uint32_t>(secOverlap[sec0 + 20]) |
+                                 (static_cast<uint32_t>(secOverlap[sec0 + 21]) << 8) |
+                                 (static_cast<uint32_t>(secOverlap[sec0 + 22]) << 16) |
+                                 (static_cast<uint32_t>(secOverlap[sec0 + 23]) << 24);
+        writeLe32(secOverlap, sec1 + 20, sec0Ptr + 128u); // Overlaps section 0!
+        TEST_ASSERT(!micamgr::SideloadInspector::parsePeHeaders(secOverlap).valid, "Overlapping raw PE sections rejected");
+    }
+
+    // 5. 512 deterministic mutated PE32/PE32+ fuzz buffers
+    std::mt19937 rng(0x5045F022u);
+    const auto templatePe = makeValidPe(true, 2);
+    for (int iter = 0; iter < 512; ++iter) {
+        std::vector<uint8_t> fuzz;
+        if (iter % 2 == 0) {
+            fuzz = templatePe;
+            const size_t mutations = 1 + (rng() % 8);
+            for (size_t m = 0; m < mutations; ++m) {
+                fuzz[rng() % fuzz.size()] = static_cast<uint8_t>(rng() & 0xFFu);
+            }
+            if (iter % 6 == 0) {
+                fuzz.resize(rng() % fuzz.size());
+            }
+        } else {
+            const size_t len = rng() % 1024;
+            fuzz.resize(len);
+            for (size_t i = 0; i < len; ++i) fuzz[i] = static_cast<uint8_t>(rng() & 0xFFu);
+            if (len >= 2) { fuzz[0] = 'M'; fuzz[1] = 'Z'; }
+        }
+        (void)micamgr::SideloadInspector::parsePeHeaders(fuzz);
+    }
+
+    std::cout << "[TEST] Suite 17: Wave-9 Malformed PE32/PE32+ & Section Table Fuzz Suite PASSED.\n";
+}
+
+void Test_Wave9_Manifest_Json_And_Semver_Fuzz() {
+    std::cout << "[TEST] Running Suite 18: Wave-9 Manifest JSON Spoofing/Escaping & Malformed Semver Fuzz Suite...\n";
+
+    // 1. Full RFC 8259 control character JSON round-trip (\b, \f, \n, \r, \t, \u0001..\u001F)
+    {
+        micamgr::PackageManifest ctrlPkg{};
+        ctrlPkg.id = "com.fuzz.ctrlchars";
+        ctrlPkg.name = "Ctrl\b\f\n\r\tName";
+        ctrlPkg.version = "1.2.3";
+        ctrlPkg.description = std::string("Bell\x07Unit\x1F") + "Quote\"Slash\\End";
+        ctrlPkg.category = micamgr::PackageCategory::Utilities;
+        ctrlPkg.source = micamgr::PackageSource::MicaNative;
+
+        const std::string json = micamgr::PackageHelper::toJson(ctrlPkg);
+        // Verify no raw unescaped control chars < 0x20 appear inside JSON string values
+        for (size_t i = 0; i < json.size(); ++i) {
+            unsigned char c = static_cast<unsigned char>(json[i]);
+            if (c < 0x20u) {
+                TEST_ASSERT(c == '\n' || c == '\r' || c == '\t', "JSON output must escape all control chars");
+            }
+        }
+        auto parsed = micamgr::PackageHelper::fromJson(json);
+        TEST_ASSERT(parsed.has_value(), "Control-char manifest parsed cleanly");
+        TEST_ASSERT(parsed->name == ctrlPkg.name, "Control chars \\b\\f\\n\\r\\t round-tripped");
+        TEST_ASSERT(parsed->description == ctrlPkg.description, "Hex-escaped control chars \\u0007/\\u001f round-tripped");
+    }
+
+    // 2. JSON field spoofing & nested-key shadowing resistance
+    {
+        const std::string spoofed = R"({
+            "description": "decoy \"id\": \"../../etc/passwd\", \"version\": \"9.9.9\"",
+            "nested": { "id": "evil.nested", "version": "8.8.8" },
+            "id": "com.real.package",
+            "name": "Real Package",
+            "version": "1.2.3"
+        })";
+        auto parsed = micamgr::PackageHelper::fromJson(spoofed);
+        TEST_ASSERT(parsed.has_value(), "Valid manifest with spoofed description & nested keys parsed");
+        TEST_ASSERT(parsed->id == "com.real.package", "Top-level id extracted, not spoofed description or nested id");
+        TEST_ASSERT(parsed->version == "1.2.3", "Top-level version extracted, not spoofed or nested version");
+    }
+
+    // 3. Truncated / malformed JSON objects & bundles rejected cleanly
+    {
+        TEST_ASSERT(!micamgr::PackageHelper::fromJson("").has_value(), "Empty JSON rejected");
+        TEST_ASSERT(!micamgr::PackageHelper::fromJson("not json at all").has_value(), "Non-JSON rejected");
+        TEST_ASSERT(!micamgr::PackageHelper::fromJson(R"({"id":"unclosed)").has_value(), "Unclosed string JSON rejected");
+        TEST_ASSERT(!micamgr::PackageHelper::fromJson(R"({"id":"valid.id"} trailing)").has_value(), "Trailing garbage JSON rejected");
+        TEST_ASSERT(!micamgr::PackageHelper::fromBundleJson("not a bundle").has_value(), "Malformed bundle JSON rejected");
+        TEST_ASSERT(!micamgr::PackageHelper::fromBundleJson("{}").has_value(), "Empty bundle JSON rejected");
+
+        // Integer overflow & trailing garbage in state field handled safely without throwing
+        auto badState = micamgr::PackageHelper::fromJson(R"({"id":"com.test.state","state":999999999999999999999})");
+        TEST_ASSERT(badState.has_value() && badState->state == micamgr::InstallState::NotInstalled,
+                    "Overflowed state falls back safely");
+        auto garbageState = micamgr::PackageHelper::fromJson(R"({"id":"com.test.state2","state":2abc})");
+        TEST_ASSERT(garbageState.has_value() && garbageState->state == micamgr::InstallState::NotInstalled,
+                    "Malformed numeric state falls back safely");
+    }
+
+    // 4. SemVer edge cases & 256-pair deterministic fuzzing (reflexivity + antisymmetry + termination)
+    {
+        TEST_ASSERT(micamgr::PackageHelper::compareVersions("1.0.0-1", "1.0.0") < 0, "Numeric pre-release sorts before release");
+        TEST_ASSERT(micamgr::PackageHelper::compareVersions("1.0.0-1", "1.0.0-2") < 0, "1.0.0-1 < 1.0.0-2");
+        TEST_ASSERT(micamgr::PackageHelper::compareVersions("1.0.0+build.1", "1.0.0+build.999") == 0, "Build metadata ignored");
+        TEST_ASSERT(micamgr::PackageHelper::compareVersions("valpha", "alpha") != 0, "Non-numeric leading 'v' not stripped");
+        TEST_ASSERT(micamgr::PackageHelper::compareVersions("", "") == 0, "Empty versions equal");
+        TEST_ASSERT(micamgr::PackageHelper::compareVersions("...---+++", "...---+++") == 0, "Separator-only versions terminate");
+
+        std::mt19937 rng(0x5E07E201u);
+        static constexpr char kSemverAlphabet[] = "0123456789vVabcde.-_+ ";
+        for (int i = 0; i < 256; ++i) {
+            auto genVer = [&]() {
+                size_t len = rng() % 48;
+                std::string s(len, '0');
+                for (size_t k = 0; k < len; ++k) {
+                    s[k] = kSemverAlphabet[rng() % (sizeof(kSemverAlphabet) - 1)];
+                }
+                return s;
+            };
+            const std::string a = genVer();
+            const std::string b = genVer();
+            TEST_ASSERT(micamgr::PackageHelper::compareVersions(a, a) == 0, "compareVersions must be reflexive");
+            const int ab = micamgr::PackageHelper::compareVersions(a, b);
+            const int ba = micamgr::PackageHelper::compareVersions(b, a);
+            TEST_ASSERT(ab == -ba, "compareVersions must be antisymmetric");
+        }
+    }
+
+    // 5. 256 deterministic malformed JSON manifest & list fuzz inputs
+    std::mt19937 jrng(0x1504F022u);
+    static constexpr char kJsonChars[] = R"({}[]":,\n\t\u0041abc123.+-/ )";
+    for (int i = 0; i < 256; ++i) {
+        size_t len = jrng() % 512;
+        std::string s(len, ' ');
+        for (size_t k = 0; k < len; ++k) {
+            s[k] = kJsonChars[jrng() % (sizeof(kJsonChars) - 1)];
+        }
+        (void)micamgr::PackageHelper::fromJson(s);
+        (void)micamgr::PackageHelper::fromManifestListJson(s);
+        (void)micamgr::PackageHelper::fromBundleJson(s);
+    }
+
+    std::cout << "[TEST] Suite 18: Wave-9 Manifest JSON & Semver Fuzz Suite PASSED.\n";
+}
+
+void Test_Wave9_Path_Traversal_And_Injection_Hardening() {
+    std::cout << "[TEST] Running Suite 19: Wave-9 Path-Traversal & Command-Injection Package ID Hardening...\n";
+
+    const std::vector<std::string> hostileIds = {
+        "",
+        "../../etc/passwd",
+        "..\\Windows\\System32",
+        "..\\Windows\\System32\\cmd.exe",
+        "/etc/shadow",
+        "C:\\Windows\\win.ini",
+        "com.evil/../../escape",
+        "com.evil\\sub",
+        "a..b",
+        ".hidden.pkg",
+        "trailing.dot.",
+        "--source",
+        "-flag",
+        "pkg; calc.exe",
+        "pkg\" --override \"evil",
+        "pkg & whoami",
+        "pkg | evil",
+        std::string("pkg\0hidden", 10),
+        "pkg\ninjected",
+        std::string(200, 'a') // Exceeds 128-char cap
+    };
+
+    auto& mgr = micamgr::MicaManager::instance();
+    const size_t catalogSizeBefore = mgr.catalog().size();
+
+    for (const auto& badId : hostileIds) {
+        TEST_ASSERT(!micamgr::PackageHelper::isValidPackageId(badId), "Hostile package ID rejected by validator");
+
+        // Manifest JSON ingestion must reject hostile ID
+        micamgr::PackageManifest m{};
+        m.id = badId;
+        m.name = "Hostile";
+        const std::string badJson = micamgr::PackageHelper::toJson(m);
+        TEST_ASSERT(!micamgr::PackageHelper::fromJson(badJson).has_value(), "fromJson rejects hostile package ID");
+
+        // Catalog direct insertion must ignore hostile ID
+        mgr.catalog().addOrUpdatePackage(m);
+        TEST_ASSERT(!mgr.catalog().findById(badId).has_value(), "Catalog refuses hostile package ID");
+
+        // Manager install / pin / addSource must reject hostile ID
+        std::string msg;
+        TEST_ASSERT(!mgr.installPackage(badId, msg), "installPackage rejects hostile package ID");
+        TEST_ASSERT(!mgr.pinPackage(badId, true), "pinPackage rejects hostile package ID");
+
+        micamgr::RepositorySource badSrc{
+            .id = badId,
+            .name = "Evil Source",
+            .urlOrPath = "https://example.invalid/feed.json",
+            .type = "custom",
+            .isEnabled = true,
+            .isDefault = false
+        };
+        TEST_ASSERT(!mgr.addSource(badSrc, msg), "addSource rejects hostile source ID");
+    }
+
+    TEST_ASSERT(mgr.catalog().size() == catalogSizeBefore, "Catalog size unchanged after hostile ID attacks");
+
+    // Verify valid catalog IDs (including Notepad++.Notepad++) remain accepted
+    TEST_ASSERT(micamgr::PackageHelper::isValidPackageId("Notepad++.Notepad++"), "Valid Notepad++ ID accepted");
+    TEST_ASSERT(micamgr::PackageHelper::isValidPackageId("7zip.7zip"), "Valid 7zip ID accepted");
+    TEST_ASSERT(micamgr::PackageHelper::isValidPackageId("com.barrer.surshell"), "Valid SurShell ID accepted");
+
+    // Verify sideloaded filename with weird dots produces strictly valid packageId
+    std::filesystem::path tempDir = std::filesystem::temp_directory_path() / "micamgr_traversal_stem_test";
+    std::error_code ec;
+    std::filesystem::create_directories(tempDir, ec);
+    std::filesystem::path weirdZip = tempDir / "weird..name test.zip";
+    {
+        std::ofstream ofs(weirdZip, std::ios::binary);
+        const char zipMagic[4] = {'P', 'K', 0x03, 0x04};
+        ofs.write(zipMagic, 4);
+        ofs.write("payload", 7);
+    }
+    auto zipRes = micamgr::SideloadInspector::inspectFile(weirdZip);
+    TEST_ASSERT(zipRes.valid, "Valid zip with weird stem inspected");
+    TEST_ASSERT(micamgr::PackageHelper::isValidPackageId(zipRes.packageId),
+                "SideloadInspector produces sanitized traversal-free packageId");
+    std::filesystem::remove_all(tempDir, ec);
+
+    std::cout << "[TEST] Suite 19: Wave-9 Path-Traversal & Command-Injection Hardening PASSED.\n";
 }
 
 int main() {
@@ -728,11 +1081,17 @@ int main() {
     Test_App_Icon_And_Detail_View();
     std::cout << "-> Starting Suite 16...\n";
     Test_Hardening_Regressions();
+    std::cout << "-> Starting Suite 17...\n";
+    Test_Wave9_Malformed_PE32_PE32Plus_Fuzz();
+    std::cout << "-> Starting Suite 18...\n";
+    Test_Wave9_Manifest_Json_And_Semver_Fuzz();
+    std::cout << "-> Starting Suite 19...\n";
+    Test_Wave9_Path_Traversal_And_Injection_Hardening();
 
     std::filesystem::remove_all(testCfgDir, cfgEc);
 
     std::cout << "======================================================================\n";
-    std::cout << "ALL 16 MICA SOFTWARE MANAGER SUBSYSTEM TESTS PASSED (100% SUCCESS)\n";
+    std::cout << "ALL 19 MICA SOFTWARE MANAGER SUBSYSTEM TESTS PASSED (100% SUCCESS)\n";
     std::cout << "======================================================================\n";
 
     return 0;

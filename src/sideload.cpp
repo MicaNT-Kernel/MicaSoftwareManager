@@ -1,8 +1,11 @@
 #include <micamgr/sideload.hpp>
+#include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <sstream>
 #include <iomanip>
 #include <array>
+#include <utility>
 #include <vector>
 
 namespace micamgr {
@@ -126,6 +129,173 @@ std::string SideloadInspector::computeSha256(const std::filesystem::path& filePa
     return core.finalize();
 }
 
+namespace {
+
+uint16_t readLe16(std::span<const uint8_t> buf, size_t offset) noexcept {
+    return static_cast<uint16_t>(
+        static_cast<uint16_t>(buf[offset]) |
+        (static_cast<uint16_t>(buf[offset + 1]) << 8));
+}
+
+uint32_t readLe32(std::span<const uint8_t> buf, size_t offset) noexcept {
+    return static_cast<uint32_t>(buf[offset]) |
+           (static_cast<uint32_t>(buf[offset + 1]) << 8) |
+           (static_cast<uint32_t>(buf[offset + 2]) << 16) |
+           (static_cast<uint32_t>(buf[offset + 3]) << 24);
+}
+
+std::string sanitizeSideloadStem(std::string_view stem) {
+    std::string out;
+    out.reserve(stem.size());
+    for (unsigned char c : stem) {
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z') || c == '-' || c == '_') {
+            out.push_back(static_cast<char>(c));
+        } else if (c == '.' || c == ' ') {
+            if (!out.empty() && out.back() != '_') {
+                out.push_back('_');
+            }
+        }
+    }
+    while (!out.empty() && (out.front() == '-' || out.front() == '.')) out.erase(out.begin());
+    while (!out.empty() && out.back() == '.') out.pop_back();
+    if (out.size() > 80) out.resize(80);
+    return out.empty() ? "package" : out;
+}
+
+} // namespace
+
+PeHeaderInfo SideloadInspector::parsePeHeaders(std::span<const uint8_t> image, uint64_t totalFileSize) {
+    PeHeaderInfo info{};
+    const uint64_t effectiveSize = (totalFileSize == 0) ? static_cast<uint64_t>(image.size()) : totalFileSize;
+
+    // 1. DOS Header (64 bytes minimum, MZ magic)
+    if (image.size() < 64) {
+        info.errorMessage = "Truncated DOS header (requires >= 64 bytes)";
+        return info;
+    }
+    if (image[0] != 0x4Du || image[1] != 0x5Au) {
+        info.errorMessage = "Missing MZ DOS signature";
+        return info;
+    }
+
+    // 2. e_lfanew bounds & overflow checks (must not overlap DOS header or wrap)
+    const uint32_t peOffset = readLe32(image, 0x3C);
+    info.peOffset = peOffset;
+    if (peOffset < 64u) {
+        info.errorMessage = "Invalid e_lfanew overlapping DOS header";
+        return info;
+    }
+    const uint64_t coffEnd = static_cast<uint64_t>(peOffset) + 24ULL;
+    if (coffEnd > image.size() || coffEnd > effectiveSize) {
+        info.errorMessage = "Truncated or out-of-bounds NT/COFF header";
+        return info;
+    }
+
+    // 3. PE\0\0 signature
+    if (image[peOffset] != 'P' || image[peOffset + 1] != 'E' ||
+        image[peOffset + 2] != 0 || image[peOffset + 3] != 0) {
+        info.errorMessage = "Invalid PE\\0\\0 NT signature";
+        return info;
+    }
+
+    // 4. COFF File Header fields
+    const uint16_t machine = readLe16(image, static_cast<size_t>(peOffset) + 4u);
+    const uint16_t numSections = readLe16(image, static_cast<size_t>(peOffset) + 6u);
+    const uint16_t sizeOfOptHeader = readLe16(image, static_cast<size_t>(peOffset) + 20u);
+
+    info.machine = machine;
+    info.sectionCount = numSections;
+
+    constexpr uint16_t kMaxWindowsPeSections = 96;
+    if (numSections > kMaxWindowsPeSections) {
+        info.errorMessage = "Section count exceeds Windows PE loader limit (96)";
+        return info;
+    }
+
+    // 5. Optional Header & Section Table bounds (64-bit overflow-proof arithmetic)
+    const uint64_t optOffset = coffEnd;
+    const uint64_t sectionTableOffset = optOffset + static_cast<uint64_t>(sizeOfOptHeader);
+    const uint64_t sectionTableBytes = static_cast<uint64_t>(numSections) * 40ULL;
+    const uint64_t headersEnd = sectionTableOffset + sectionTableBytes;
+    if (headersEnd > image.size() || headersEnd > effectiveSize) {
+        info.errorMessage = "Optional header or section table extends past buffer/file end";
+        return info;
+    }
+
+    if (sizeOfOptHeader > 0) {
+        if (sizeOfOptHeader < 2) {
+            info.errorMessage = "Truncated PE optional header magic";
+            return info;
+        }
+        const uint16_t optMagic = readLe16(image, static_cast<size_t>(optOffset));
+        if (optMagic == 0x010Bu) {
+            if (sizeOfOptHeader < 96u) {
+                info.errorMessage = "Truncated PE32 optional header (< 96 bytes)";
+                return info;
+            }
+            info.isPe32Plus = false;
+        } else if (optMagic == 0x020Bu) {
+            if (sizeOfOptHeader < 112u) {
+                info.errorMessage = "Truncated PE32+ optional header (< 112 bytes)";
+                return info;
+            }
+            info.isPe32Plus = true;
+        } else {
+            info.errorMessage = "Unrecognized PE optional header magic";
+            return info;
+        }
+    }
+
+    // 6. Section Table validation: integer wraparound, header overlap, EOF bounds, and raw range overlaps
+    std::vector<std::pair<uint64_t, uint64_t>> rawRanges;
+    rawRanges.reserve(numSections);
+
+    for (uint16_t s = 0; s < numSections; ++s) {
+        const size_t secOff = static_cast<size_t>(sectionTableOffset + static_cast<uint64_t>(s) * 40ULL);
+        const uint32_t virtualSize = readLe32(image, secOff + 8u);
+        const uint32_t virtualAddress = readLe32(image, secOff + 12u);
+        const uint32_t sizeOfRawData = readLe32(image, secOff + 16u);
+        const uint32_t pointerToRawData = readLe32(image, secOff + 20u);
+
+        if (static_cast<uint64_t>(virtualAddress) + static_cast<uint64_t>(virtualSize) > 0xFFFFFFFFULL) {
+            info.errorMessage = "PE section VirtualAddress + VirtualSize wraps 32-bit address space";
+            return info;
+        }
+        const uint64_t rawStart = static_cast<uint64_t>(pointerToRawData);
+        const uint64_t rawEnd = rawStart + static_cast<uint64_t>(sizeOfRawData);
+        if (rawEnd > 0xFFFFFFFFULL) {
+            info.errorMessage = "PE section PointerToRawData + SizeOfRawData wraps 32-bit offset";
+            return info;
+        }
+        if (sizeOfRawData > 0) {
+            if (rawStart < headersEnd) {
+                info.errorMessage = "PE section raw data overlaps DOS/NT/section headers";
+                return info;
+            }
+            if (rawEnd > effectiveSize) {
+                info.errorMessage = "PE section raw data extends past end of file";
+                return info;
+            }
+            for (const auto& [prevStart, prevEnd] : rawRanges) {
+                if (!(rawEnd <= prevStart || prevEnd <= rawStart)) {
+                    info.errorMessage = "Overlapping PE section raw file ranges detected";
+                    return info;
+                }
+            }
+            rawRanges.emplace_back(rawStart, rawEnd);
+        }
+    }
+
+    if (machine == 0x8664u) info.architecture = "x64";
+    else if (machine == 0xAA64u) info.architecture = "arm64";
+    else if (machine == 0x014Cu) info.architecture = "x86";
+    else info.architecture = "x86";
+
+    info.valid = true;
+    return info;
+}
+
 SideloadInspectResult SideloadInspector::inspectFile(const std::filesystem::path& filePath) {
     SideloadInspectResult res;
     std::error_code ec;
@@ -139,6 +309,7 @@ SideloadInspectResult SideloadInspector::inspectFile(const std::filesystem::path
     res.fileSizeBytes = ec ? 0ULL : static_cast<uint64_t>(fsize);
     res.sha256 = computeSha256(filePath);
     res.appName = filePath.stem().string();
+    const std::string safeStem = sanitizeSideloadStem(res.appName);
 
     std::ifstream f(filePath, std::ios::binary);
     if (!f.is_open()) {
@@ -147,8 +318,11 @@ SideloadInspectResult SideloadInspector::inspectFile(const std::filesystem::path
         return res;
     }
 
-    std::vector<uint8_t> header(4096, 0);
-    f.read(reinterpret_cast<char*>(header.data()), header.size());
+    constexpr size_t kMaxHeaderRead = 65536;
+    const size_t readSize = static_cast<size_t>(std::min<uint64_t>(
+        res.fileSizeBytes == 0 ? 4096ULL : res.fileSizeBytes, kMaxHeaderRead));
+    std::vector<uint8_t> header(std::max<size_t>(readSize, 64u), 0);
+    f.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
     std::streamsize bytesRead = f.gcount();
 
     if (bytesRead < 4) {
@@ -157,32 +331,20 @@ SideloadInspectResult SideloadInspector::inspectFile(const std::filesystem::path
         return res;
     }
 
-    // Check for PE executable (MZ header)
+    // Check for PE32 / PE32+ executable (MZ header) with strict header & section validation
     if (header[0] == 0x4D && header[1] == 0x5A) {
+        const auto peInfo = parsePeHeaders(
+            std::span<const uint8_t>(header.data(), static_cast<size_t>(bytesRead)),
+            res.fileSizeBytes);
+        if (!peInfo.valid) {
+            res.valid = false;
+            res.errorMessage = "Malformed PE executable: " + peInfo.errorMessage;
+            return res;
+        }
         res.format = "PE/Win32 Executable";
         res.valid = true;
-        res.architecture = "x86";
-
-        if (bytesRead >= 0x40) {
-            const uint32_t peOffset =
-                static_cast<uint32_t>(header[0x3C]) |
-                (static_cast<uint32_t>(header[0x3D]) << 8) |
-                (static_cast<uint32_t>(header[0x3E]) << 16) |
-                (static_cast<uint32_t>(header[0x3F]) << 24);
-            const uint32_t avail = static_cast<uint32_t>(bytesRead);
-            if (peOffset <= avail && (avail - peOffset) >= 6U) {
-                if (header[peOffset] == 'P' && header[peOffset + 1] == 'E' &&
-                    header[peOffset + 2] == 0 && header[peOffset + 3] == 0) {
-                    const uint16_t machine = static_cast<uint16_t>(
-                        static_cast<uint16_t>(header[peOffset + 4]) |
-                        (static_cast<uint16_t>(header[peOffset + 5]) << 8));
-                    if (machine == 0x8664) res.architecture = "x64";
-                    else if (machine == 0xaa64) res.architecture = "arm64";
-                    else if (machine == 0x014c) res.architecture = "x86";
-                }
-            }
-        }
-        res.packageId = "sideload.win32." + res.appName;
+        res.architecture = peInfo.architecture;
+        res.packageId = "sideload.win32." + safeStem;
         res.version = "1.0.0";
         return res;
     }
@@ -196,15 +358,15 @@ SideloadInspectResult SideloadInspector::inspectFile(const std::filesystem::path
         if (fullPreview.find("AndroidManifest.xml") != std::string::npos || filePath.extension() == ".apk") {
             res.format = "APK/Android (AOSP)";
             res.architecture = "universal";
-            res.packageId = "sideload.android." + res.appName;
+            res.packageId = "sideload.android." + safeStem;
         } else if (fullPreview.find("AppxManifest.xml") != std::string::npos || filePath.extension() == ".msix" || filePath.extension() == ".appx") {
             res.format = "MSIX/AppX Windows Package";
             res.architecture = "universal";
-            res.packageId = "sideload.msix." + res.appName;
+            res.packageId = "sideload.msix." + safeStem;
         } else {
             res.format = "ZIP Archive / Portable Bundle";
             res.architecture = "portable";
-            res.packageId = "sideload.zip." + res.appName;
+            res.packageId = "sideload.zip." + safeStem;
         }
         res.version = "1.0.0";
         return res;

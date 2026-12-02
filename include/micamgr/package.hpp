@@ -10,6 +10,9 @@ namespace micamgr {
 
 class PackageHelper {
 public:
+    /// Validates a package or repository identifier against path traversal, shell injection, and control characters.
+    [[nodiscard]] static bool isValidPackageId(std::string_view id) noexcept;
+
     /// Compares two version strings (e.g., "1.2.3" vs "1.2.4").
     /// Returns: -1 if v1 < v2, 0 if v1 == v2, 1 if v1 > v2.
     static int compareVersions(std::string_view v1, std::string_view v2);

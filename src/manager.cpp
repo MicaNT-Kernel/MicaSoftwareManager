@@ -27,15 +27,28 @@ std::string getEnvVar(const char* name) {
 }
 
 std::string escapeJsonStr(std::string_view str) {
+    static constexpr char kHex[] = "0123456789abcdef";
     std::string out;
     out.reserve(str.size() + 8);
-    for (char c : str) {
-        if (c == '"') out += "\\\"";
-        else if (c == '\\') out += "\\\\";
-        else if (c == '\n') out += "\\n";
-        else if (c == '\r') out += "\\r";
-        else if (c == '\t') out += "\\t";
-        else out.push_back(c);
+    for (unsigned char c : str) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20u) {
+                    out += "\\u00";
+                    out.push_back(kHex[(c >> 4) & 0xFu]);
+                    out.push_back(kHex[c & 0xFu]);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
     }
     return out;
 }
@@ -205,13 +218,19 @@ void MicaManager::initialize() {
 static std::string sanitizePackageId(std::string_view name) {
     std::string id;
     id.reserve(name.size());
-    for (char c : name) {
-        if (std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '-' || c == '_') {
-            id.push_back(c);
-        } else if (c == ' ') {
-            id.push_back('.');
+    for (unsigned char c : name) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '+') {
+            id.push_back(static_cast<char>(c));
+        } else if (c == '.' || c == ' ') {
+            if (!id.empty() && id.back() != '.') {
+                id.push_back('.');
+            }
         }
     }
+    while (!id.empty() && (id.front() == '.' || id.front() == '-')) id.erase(id.begin());
+    while (!id.empty() && id.back() == '.') id.pop_back();
+    if (id.size() > 100) id.resize(100);
+    while (!id.empty() && id.back() == '.') id.pop_back();
     return id.empty() ? "unknown" : id;
 }
 
@@ -322,6 +341,10 @@ bool MicaManager::isScanning() const noexcept {
 }
 
 bool MicaManager::installPackage(std::string_view packageId, std::string& outMessage) {
+    if (!PackageHelper::isValidPackageId(packageId)) {
+        outMessage = "Invalid or unsafe package ID rejected: " + std::string(packageId);
+        return false;
+    }
     auto optPkg = catalog_.findById(packageId);
     if (!optPkg) {
         outMessage = "Package not found: " + std::string(packageId);
@@ -469,6 +492,9 @@ bool MicaManager::sideloadFile(const std::filesystem::path& path, std::string& o
 }
 
 bool MicaManager::pinPackage(std::string_view packageId, bool pin) {
+    if (!PackageHelper::isValidPackageId(packageId)) {
+        return false;
+    }
     bool ok = catalog_.pinPackage(packageId, pin);
     if (ok) {
         std::filesystem::path pinPath = getPinsConfigPath();
@@ -827,6 +853,10 @@ std::vector<RepositorySource> MicaManager::getSources() const {
 bool MicaManager::addSource(const RepositorySource& source, std::string& outMessage) {
     if (source.id.empty() || source.name.empty() || source.urlOrPath.empty()) {
         outMessage = "Error: Source ID, Name, and URL cannot be empty.";
+        return false;
+    }
+    if (!PackageHelper::isValidPackageId(source.id)) {
+        outMessage = "Error: Source ID contains unsafe or path-traversal characters: " + source.id;
         return false;
     }
     {
